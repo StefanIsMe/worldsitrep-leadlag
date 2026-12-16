@@ -33,6 +33,7 @@ jobs:
       - name: Statistics tests
         run: python tests/test_ledger.py
       - name: Run ledger
+        id: run
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           MODE: ${{ github.event.schedule == '17 */3 * * *' && 'sample' || 'all' }}
@@ -51,4 +52,9 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git commit -m "chore: signal ledger update"
           for i in 1 2 3; do git pull --rebase origin main && git push && exit 0; sleep $((i*5)); done
+          exit 1
+      - name: Fail if market data could not be refreshed
+        if: steps.run.outputs.stale == 'true'
+        run: |
+          echo "Polymarket market discovery failed: odds are stale. See the Run ledger log."
           exit 1

@@ -36,6 +36,7 @@ per market question, for the site).
 from __future__ import annotations
 
 import datetime as dt
+import gzip
 import json
 import os
 import re
@@ -59,7 +60,10 @@ FLIGHT_LIST = ("https://api.github.com/repos/StefanIsMe/"
                "worldsitrep-flight-data/contents/flight-data/archive")
 CACHE_RAW = ("https://raw.githubusercontent.com/StefanIsMe/"
              "worldsitrep-cache/main")
-UA = {"User-Agent": "worldsitrep-ledger/1.0"}
+# Gamma refuses /events pages above 50 rows unless gzip is accepted (HTTP 406).
+UA = {"User-Agent": "worldsitrep-ledger/1.0", "Accept-Encoding": "gzip"}
+# Set when market discovery fails, so the workflow can go red.
+STALE: list[str] = []
 
 TAG = os.environ.get("LEDGER_TAG", "geopolitics")
 MIN_VOLUME = float(os.environ.get("LEDGER_MIN_VOLUME", "100000"))
@@ -82,7 +86,11 @@ def get(url: str, timeout: int = 60, tries: int = 3) -> bytes:
     for i in range(tries):
         try:
             req = urllib.request.Request(url, headers=headers)
-            return urllib.request.urlopen(req, timeout=timeout).read()
+            with urllib.request.urlopen(req, timeout=timeout) as res:
+                body = res.read()
+                if res.headers.get("Content-Encoding") == "gzip":
+                    body = gzip.decompress(body)
+            return body
         except Exception:
             if i == tries - 1:
                 raise
@@ -349,6 +357,7 @@ def update_markets(regions: dict) -> list[str]:
         events = discover_events()
     except Exception as e:
         print(f"gamma: {str(e)[:120]} (keeping cached markets)", flush=True)
+        STALE.append(str(e)[:120])
         return [f[:-5] for f in sorted(os.listdir(MARKET_DIR))] if os.path.isdir(MARKET_DIR) else []
     today = today_utc().isoformat()
     live = []
@@ -599,6 +608,9 @@ def main(argv: list[str]) -> None:
         update_signals(regions)
         live = update_markets(regions)
         score(regions, live)
+        if STALE and os.environ.get("GITHUB_OUTPUT"):
+            with open(os.environ["GITHUB_OUTPUT"], "a") as fh:
+                fh.write("stale=true\n")
 
 
 if __name__ == "__main__":
