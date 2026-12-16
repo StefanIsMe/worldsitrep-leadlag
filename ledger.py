@@ -8,7 +8,7 @@ Runs on GitHub Actions (public repo = free minutes), stdlib only.
 
 Inputs (all public unless noted):
   - Polymarket gamma-api: every open event tagged geopolitics above
-    MIN_VOLUME, plus its daily price history from clob prices-history.
+    MIN_VOLUME, plus its daily price history from data-api v2 prices-history.
   - worldsitrep-flight-data archive: military aircraft per snapshot per
     region (backfilled from 2026-08-30).
   - worldsitrep-cache global-vessel-data/latest.json: ships seen in each
@@ -36,6 +36,7 @@ per market question, for the site).
 from __future__ import annotations
 
 import datetime as dt
+import gzip
 import json
 import os
 import re
@@ -52,14 +53,17 @@ SAMPLE_DIR = os.path.join(OUT, "samples")
 REGISTRY = os.path.join(OUT, "registry.json")
 
 GAMMA = "https://gamma-api.polymarket.com"
-CLOB = "https://clob.polymarket.com"
+HISTORY = "https://data-api.polymarket.com/v2/prices-history"
 FLIGHT_ARCHIVE = ("https://raw.githubusercontent.com/StefanIsMe/"
                   "worldsitrep-flight-data/main/flight-data/archive")
 FLIGHT_LIST = ("https://api.github.com/repos/StefanIsMe/"
                "worldsitrep-flight-data/contents/flight-data/archive")
 CACHE_RAW = ("https://raw.githubusercontent.com/StefanIsMe/"
              "worldsitrep-cache/main")
-UA = {"User-Agent": "worldsitrep-ledger/1.0"}
+# Gamma refuses /events pages above 50 rows unless gzip is accepted (HTTP 406).
+UA = {"User-Agent": "worldsitrep-ledger/1.0", "Accept-Encoding": "gzip"}
+# Set when market discovery fails, so the workflow can go red.
+STALE: list[str] = []
 
 TAG = os.environ.get("LEDGER_TAG", "geopolitics")
 MIN_VOLUME = float(os.environ.get("LEDGER_MIN_VOLUME", "100000"))
@@ -82,7 +86,11 @@ def get(url: str, timeout: int = 60, tries: int = 3) -> bytes:
     for i in range(tries):
         try:
             req = urllib.request.Request(url, headers=headers)
-            return urllib.request.urlopen(req, timeout=timeout).read()
+            with urllib.request.urlopen(req, timeout=timeout) as res:
+                body = res.read()
+                if res.headers.get("Content-Encoding") == "gzip":
+                    body = gzip.decompress(body)
+            return body
         except Exception:
             if i == tries - 1:
                 raise
@@ -333,13 +341,20 @@ def discover_events() -> list[dict]:
 
 
 def price_history(token: str) -> dict[str, float]:
-    q = urllib.parse.urlencode({"market": token, "interval": "max",
-                                "fidelity": 1440})
-    hist = get_json(f"{CLOB}/prices-history?{q}").get("history", [])
+    """Daily closes. The CLOB history route was retired in 2026 (HTTP 410)."""
+    params = {"token_id": token, "interval": "max", "bucket_seconds": 86400}
+    points: list[dict] = []
+    for _ in range(20):
+        page = get_json(f"{HISTORY}?{urllib.parse.urlencode(params)}")
+        points.extend(page.get("data", []))
+        paging = page.get("pagination") or {}
+        if not paging.get("has_more") or not paging.get("next_cursor"):
+            break
+        params["cursor"] = paging["next_cursor"]
     closes: dict[str, float] = {}
-    for h in sorted(hist, key=lambda h: h["t"]):
-        day = dt.datetime.fromtimestamp(h["t"], dt.timezone.utc).date().isoformat()
-        closes[day] = round(float(h["p"]), 4)
+    for h in sorted(points, key=lambda h: h["timestamp"]):
+        day = dt.datetime.fromtimestamp(h["timestamp"], dt.timezone.utc).date().isoformat()
+        closes[day] = round(float(h["price"]), 4)
     return closes
 
 
@@ -349,9 +364,10 @@ def update_markets(regions: dict) -> list[str]:
         events = discover_events()
     except Exception as e:
         print(f"gamma: {str(e)[:120]} (keeping cached markets)", flush=True)
+        STALE.append(str(e)[:120])
         return [f[:-5] for f in sorted(os.listdir(MARKET_DIR))] if os.path.isdir(MARKET_DIR) else []
     today = today_utc().isoformat()
-    live = []
+    live, failed = [], 0
     for e in events:
         m = best_market(e)
         if not m:
@@ -374,10 +390,13 @@ def update_markets(regions: dict) -> list[str]:
             rec["closes"].update({d: p for d, p in hist.items() if d < today})
         except Exception as ex:
             print(f"history {slug}: {str(ex)[:80]}", flush=True)
+            failed += 1
         save(path, rec)
         live.append(slug)
         time.sleep(0.3)
-    print(f"markets: {len(live)} live", flush=True)
+    print(f"markets: {len(live)} live, {failed} history failures", flush=True)
+    if live and failed * 2 > len(live):
+        STALE.append(f"price history failed for {failed} of {len(live)} markets")
     return live
 
 
@@ -599,6 +618,9 @@ def main(argv: list[str]) -> None:
         update_signals(regions)
         live = update_markets(regions)
         score(regions, live)
+        if STALE and os.environ.get("GITHUB_OUTPUT"):
+            with open(os.environ["GITHUB_OUTPUT"], "a") as fh:
+                fh.write("stale=true\n")
 
 
 if __name__ == "__main__":
