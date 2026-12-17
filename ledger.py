@@ -303,11 +303,35 @@ def signal_series(regions: dict) -> dict[str, dict[str, float]]:
 
 # -------------------------------------------------------------- markets
 
-def best_market(event: dict) -> dict | None:
-    best = None
+def yes_price(m: dict) -> float:
+    try:
+        prices = json.loads(m.get("outcomePrices") or "[]")
+        return float(prices[0]) if prices else float(m.get("lastTradePrice") or 0)
+    except (json.JSONDecodeError, TypeError, ValueError):
+        return 0.0
+
+
+def best_market(event: dict, now: dt.datetime | None = None) -> dict | None:
+    """The one answer an event is tracked by.
+
+    Date ladders ("by...?"): the most traded open rung. Mutually exclusive
+    answers (negRisk, "Venezuela leader end of 2026?"): the current leader,
+    because the most traded answer is often a long shot people bet against
+    (Richard Grenell at <1% headlined Venezuela). Rungs past their end date
+    and untraded placeholders ("Person A") never count.
+    """
+    now = now or dt.datetime.now(dt.timezone.utc)
+    cands = []
     for m in event.get("markets", []):
         if m.get("closed") or not m.get("active", True):
             continue
+        end = m.get("endDate")
+        if end:
+            try:
+                if dt.datetime.fromisoformat(end.replace("Z", "+00:00")) < now:
+                    continue
+            except ValueError:
+                pass
         try:
             tokens = json.loads(m.get("clobTokenIds") or "[]")
         except json.JSONDecodeError:
@@ -315,10 +339,15 @@ def best_market(event: dict) -> dict | None:
         if not tokens:
             continue
         vol = float(m.get("volumeNum") or m.get("volume") or 0)
-        if best is None or vol > best["volume"]:
-            best = {"question": m.get("question", ""), "token": tokens[0],
-                    "volume": vol, "endDate": m.get("endDate")}
-    return best
+        cands.append({"question": m.get("question", ""), "token": tokens[0],
+                      "volume": vol, "endDate": end, "price": yes_price(m),
+                      "outcome": m.get("groupItemTitle") or None})
+    if not cands:
+        return None
+    traded = [c for c in cands if c["volume"] > 0]
+    if (event.get("negRisk") or event.get("enableNegRisk")) and len(traded) > 1:
+        return {**max(traded, key=lambda c: c["price"]), "exclusive": True}
+    return max(cands, key=lambda c: c["volume"])
 
 
 def discover_events() -> list[dict]:
@@ -375,14 +404,25 @@ def update_markets(regions: dict) -> list[str]:
         slug = e["slug"]
         path = os.path.join(MARKET_DIR, slug + ".json")
         rec = load(path, {"slug": slug, "closes": {}})
-        text = " ".join([e.get("title", ""), m["question"],
-                         (e.get("description") or "")[:600]])
+        # Regions come from the title and question; the description is read
+        # only when they name no region (its boilerplate put an Iran uranium
+        # market under Taiwan and the South China Sea).
+        regions_found = match_regions(" ".join([e.get("title", ""), m["question"]]), regions)
+        if regions_found == ["global"]:
+            regions_found = match_regions((e.get("description") or "")[:600], regions)
+        if rec.get("token") and rec["token"] != m["token"]:
+            # A different answer is tracked now: its prices are another series.
+            rec["closes"] = {}
         rec.update({
-            "title": e.get("title", ""), "question": m["question"],
+            # An exclusive-answer event is titled by the answer its price
+            # belongs to: "Venezuela leader end of 2026? 85%" said nothing.
+            "title": m["question"] if m.get("exclusive") else e.get("title", ""),
+            "eventTitle": e.get("title", ""), "question": m["question"],
             "url": f"https://polymarket.com/event/{slug}",
             "token": m["token"], "volume": round(m["volume"]),
             "eventVolume": round(float(e.get("volume") or 0)),
-            "endDate": m["endDate"], "regions": match_regions(text, regions),
+            "endDate": m["endDate"], "regions": regions_found,
+            "outcome": m.get("outcome"),
         })
         try:
             hist = price_history(m["token"])
