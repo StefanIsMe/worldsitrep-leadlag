@@ -79,6 +79,35 @@ def test_watch_row():
     assert ledger.watch_row("x", {"token": ""}) is None
 
 
+def test_best_market_picks_leader_for_exclusive_answers():
+    now = ledger.dt.datetime(2026, 12, 17, tzinfo=ledger.dt.timezone.utc)
+    ev = {"negRisk": True, "markets": [
+        {"question": "Will Richard Grenell lead Venezuela?", "groupItemTitle": "Richard Grenell",
+         "clobTokenIds": '["g"]', "volumeNum": 90_000_000, "outcomePrices": '["0.0005","0.9995"]',
+         "endDate": "2027-01-01T04:59:00Z"},
+        {"question": "Will Maduro lead Venezuela?", "groupItemTitle": "Nicolas Maduro",
+         "clobTokenIds": '["m"]', "volumeNum": 6_000_000, "outcomePrices": '["0.85","0.15"]',
+         "endDate": "2027-01-01T04:59:00Z"},
+        {"question": "Will Person A lead Venezuela?", "groupItemTitle": "Person A",
+         "clobTokenIds": '["p"]', "volumeNum": 0, "outcomePrices": '["0.5","0.5"]',
+         "endDate": "2027-01-01T04:59:00Z"},
+    ]}
+    best = ledger.best_market(ev, now)
+    assert best["token"] == "m" and best["outcome"] == "Nicolas Maduro", best
+
+
+def test_best_market_ladder_skips_expired_rungs():
+    now = ledger.dt.datetime(2026, 12, 17, tzinfo=ledger.dt.timezone.utc)
+    ev = {"markets": [
+        {"question": "Ceasefire through December 15?", "clobTokenIds": '["old"]',
+         "volumeNum": 50_000_000, "outcomePrices": '["0.97","0.03"]', "endDate": "2026-12-16T00:00:00Z"},
+        {"question": "Ceasefire through December 31?", "clobTokenIds": '["new"]',
+         "volumeNum": 1_000_000, "outcomePrices": '["0.9","0.1"]', "endDate": "2027-01-01T00:00:00Z"},
+    ]}
+    assert ledger.best_market(ev, now)["token"] == "new"
+    assert ledger.best_market({"markets": [ev["markets"][0]]}, now) is None
+
+
 if __name__ == "__main__":
     for name, fn in sorted(globals().items()):
         if name.startswith("test_"):
