@@ -147,19 +147,37 @@ def match_regions(text: str, regions: dict) -> list[str]:
 
 # --------------------------------------------------------------- sample
 
-def sample_ships(regions: dict, now: dt.datetime | None = None) -> dict:
-    """Count ships seen in the last few hours in each region."""
+def parse_time(value) -> dt.datetime | None:
+    try:
+        return dt.datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+
+
+def feed_was_live(row: dict) -> bool:
+    """Whether a sample was taken from a feed that was still running.
+
+    An old feed holds no ship seen in the last hours, so it was counted as an
+    empty sea: one sample in ten said 0 ships, and every one after the feed
+    shut down for good on 30 December 2026.
+    """
+    at, fed = parse_time(row.get("at")), parse_time(row.get("feedAt"))
+    return bool(at and fed) and at - fed < dt.timedelta(hours=SHIP_FRESH_HOURS)
+
+
+def sample_ships(regions: dict, now: dt.datetime | None = None) -> dict | None:
+    """Count ships seen in the last few hours in each region. None when the
+    feed itself is old: no data is not the same as no ships."""
     now = now or dt.datetime.now(dt.timezone.utc)
     feed = get_json(f"{CACHE_RAW}/global-vessel-data/latest.json", timeout=120)
+    if not feed_was_live({"at": now.isoformat(), "feedAt": feed.get("collectedAt")}):
+        print(f"ships sample skipped: feed last collected {feed.get('collectedAt')}", flush=True)
+        return None
     cutoff = now - dt.timedelta(hours=SHIP_FRESH_HOURS)
     counts = {rid: 0 for rid in regions}
     for v in feed.get("vessels", []):
-        try:
-            seen = dt.datetime.fromisoformat(
-                str(v.get("observedAt")).replace("Z", "+00:00"))
-        except ValueError:
-            continue
-        if seen < cutoff:
+        seen = parse_time(v.get("observedAt"))
+        if seen is None or seen < cutoff:
             continue
         for rid, reg in regions.items():
             if in_box(v.get("lat"), v.get("lng"), reg["bbox"]):
@@ -225,7 +243,9 @@ def ship_means(day: str) -> dict:
     if os.path.exists(path):
         for line in open(path):
             try:
-                rows.append(json.loads(line)["ships"])
+                row = json.loads(line)
+                if feed_was_live(row):
+                    rows.append(row["ships"])
             except (json.JSONDecodeError, KeyError):
                 continue
     # Fewer than four samples (12h) is not a full day.
@@ -268,10 +288,14 @@ def update_signals(regions: dict) -> None:
                 changed = True
             except Exception as e:
                 print(f"flights {day}: {str(e)[:80]}", flush=True)
-        if "ships" not in row:
+        # Worked out anew from the samples each time, so a rule about which
+        # samples count also mends the days already filed.
+        if os.path.exists(os.path.join(SAMPLE_DIR, day + ".jsonl")):
             ships = ship_means(day)
-            if ships:
-                row["ships"] = ships
+            if ships != row.get("ships", {}):
+                row.pop("ships", None)
+                if ships:
+                    row["ships"] = ships
                 changed = True
         if day == yesterday and "wire" not in row:
             row["wire"] = wire_counts(day, regions)
